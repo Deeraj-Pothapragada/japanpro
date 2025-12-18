@@ -1,0 +1,28 @@
+# Japanese Pronunciation Assessment App
+# =====================================
+
+# Core audio processing
+librosa>=0.10.0
+numpy>=1.24.0
+scipy>=1.10.0
+soundfile>=0.12.0
+
+# Visualization
+matplotlib>=3.7.0
+pillow>=10.0.0
+
+# Web interface
+streamlit>=1.28.0
+
+# OpenAI API (TTS + GPT-5-mini vision)
+openai>=1.50.0
+
+# Deepgram API (Speech-to-text via WebSocket)
+websocket-client>=1.6.0
+
+# Environment
+python-dotenv>=1.0.0
+
+# Japanese text processing (MeCab for kanji readings)
+fugashi>=1.3.0
+unidic-lite>=1.0.8
