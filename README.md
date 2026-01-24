@@ -13,17 +13,19 @@ AI-powered Japanese pronunciation practice using speech recognition, spectrogram
 ## Quick Start
 
 ```bash
+# Create and activate virtual environment
+python -m venv venv
+source venv/bin/activate  # On Windows: venv\Scripts\activate
+
 # Install dependencies
 pip install -r requirements.txt
-
-# Set API keys
-export OPENAI_API_KEY="your-openai-key"
-export DEEPGRAM_API_KEY="your-deepgram-key"
 
 # Run the app
 cd app
 streamlit run main_tts.py
 ```
+
+API keys (OpenAI and Deepgram) are entered in the app sidebar after launching.
 
 ## Project Structure
 
