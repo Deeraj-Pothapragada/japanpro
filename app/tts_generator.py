@@ -1,7 +1,7 @@
 """
 TTS-based Reference Audio Generator
 
-Uses OpenAI's gpt-4o-mini-tts to generate native-quality Japanese pronunciation
+Uses OpenAI's gpt-4o-mini-tts to generate high-quality Japanese pronunciation
 on demand. No corpus needed!
 
 Benefits over corpus approach:
@@ -149,7 +149,7 @@ class TTSAudioGenerator:
             ),
             'natural': (
                 "Speak at a natural conversational pace. "
-                "Use natural rhythm and intonation as a native speaker would. "
+                "Use natural rhythm and intonation."
                 "Don't over-emphasize."
             ),
             'pitch_focus': (

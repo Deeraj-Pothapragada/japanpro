@@ -99,7 +99,7 @@ def create_comparison_image(user_spec: np.ndarray,
                             hop_length: int = 512,
                             output_path: Optional[str] = None,
                             user_title: str = "Your Pronunciation",
-                            ref_title: str = "Native Speaker Reference") -> str:
+                            ref_title: str = "Reference Pronunciation") -> str:
     """
     Create side-by-side spectrogram comparison for LLM analysis.
     
@@ -117,7 +117,7 @@ def create_comparison_image(user_spec: np.ndarray,
     """
     fig, axes = plt.subplots(2, 1, figsize=(12, 8))
     
-    # Reference (native) spectrogram - TOP
+    # Reference spectrogram - TOP
     librosa.display.specshow(
         ref_spec, sr=sr, hop_length=hop_length,
         x_axis='time', y_axis='mel',
@@ -186,7 +186,7 @@ def create_pitch_comparison_plot(user_pitch: dict,
     ref_f0 = ref_pitch['f0_semitones'].copy()
     ref_f0[np.isnan(ref_f0)] = None
     ax.plot(ref_times, ref_f0, 'b-', linewidth=2, 
-            label='Native Speaker', alpha=0.8)
+            label='Reference', alpha=0.8)
     
     # Plot user pitch
     user_f0 = user_pitch['f0_semitones'].copy()

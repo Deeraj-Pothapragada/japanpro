@@ -35,6 +35,7 @@ from mora_analysis import (
 # Page config
 st.set_page_config(
     page_title="Japanese Pronunciation Trainer",
+    page_icon="🎌",
     layout="wide"
 )
 
@@ -177,7 +178,7 @@ def transcribe_audio_realtime(audio_bytes: bytes, api_key: str) -> str:
 def main():
     init_session()
 
-    st.title("🎌 Japanese Pronunciation Trainer")
+    st.title("Japanese Pronunciation Trainer")
     st.markdown("*Record any Japanese sentence and get AI-powered pronunciation feedback*")
 
     # Sidebar - Settings
@@ -280,7 +281,7 @@ def main():
         # Generate reference button
         if st.session_state.corrected_transcription:
             if st.button("Generate Reference", type="primary"):
-                with st.spinner("Generating native pronunciation..."):
+                with st.spinner("Generating reference pronunciation..."):
                     try:
                         ref_audio, sr = generate_reference_audio(
                             st.session_state.corrected_transcription,
@@ -498,7 +499,7 @@ def analyze_pronunciation(user_audio, ref_audio, text, openai_key):
                     api_key=openai_key
                 )
 
-                st.markdown("### 🤖 AI Analysis")
+                st.markdown("### AI Analysis")
                 st.markdown(feedback)
 
                 os.unlink(ai_image_path)

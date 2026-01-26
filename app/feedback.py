@@ -66,7 +66,7 @@ def analyze_spectrograms_with_gpt5(
 - Detected Pitch Pattern: {quantitative_scores.get('detected_pattern', 'N/A')}
 
 The image shows two mel-spectrograms stacked vertically:
-- **TOP**: Reference pronunciation by a native Japanese speaker
+- **TOP**: Reference pronunciation (AI-generated)
 - **BOTTOM**: Learner's pronunciation attempt
 
 Please provide helpful feedback:
@@ -152,12 +152,12 @@ def analyze_pitch_contour_with_gpt5(
 Expected pattern: {expected_pattern} - {pattern_desc}
 
 The graph shows:
-- Blue line: Native speaker's pitch contour (reference)
+- Blue line: Reference pitch contour
 - Red line: Learner's pitch contour (attempt)
 - Y-axis: Pitch in semitones (higher = higher pitch)
 - X-axis: Time in seconds
 
-Provide a brief analysis (3-4 sentences) of how well the learner's pitch matches the native speaker's pattern. Focus on:
+Provide a brief analysis (3-4 sentences) of how well the learner's pitch matches the reference pattern. Focus on:
 1. Does the overall shape match?
 2. Are the high and low points in similar positions?
 3. Any specific areas to work on?
@@ -272,7 +272,7 @@ def analyze_spectrograms_from_base64(
 - Pitch: {quantitative_scores.get('pitch_score', 'N/A'):.1f}/100
 
 The image shows:
-- TOP: Native speaker reference
+- TOP: Reference pronunciation
 - BOTTOM: Learner's attempt
 
 Provide brief, encouraging feedback on:
