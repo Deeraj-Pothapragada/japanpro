@@ -35,7 +35,6 @@ from mora_analysis import (
 # Page config
 st.set_page_config(
     page_title="Japanese Pronunciation Trainer",
-    page_icon="🎌",
     layout="wide"
 )
 
@@ -220,7 +219,7 @@ def main():
 
     # === LEFT COLUMN: User Recording ===
     with col1:
-        st.header("🎤 Your Recording")
+        st.header("Your Recording")
 
         # Audio input
         user_audio_input = st.audio_input("Record your pronunciation")
@@ -243,7 +242,7 @@ def main():
                 st.audio(wav_bytes, format='audio/wav')
 
                 # Transcribe button
-                if st.button("📝 Transcribe", type="primary"):
+                if st.button("Transcribe", type="primary"):
                     with st.spinner("Transcribing with Deepgram..."):
                         try:
                             transcription = transcribe_audio_realtime(
@@ -276,11 +275,11 @@ def main():
 
     # === RIGHT COLUMN: Reference ===
     with col2:
-        st.header("📢 Reference")
+        st.header("Reference")
 
         # Generate reference button
         if st.session_state.corrected_transcription:
-            if st.button("🔊 Generate Reference", type="primary"):
+            if st.button("Generate Reference", type="primary"):
                 with st.spinner("Generating native pronunciation..."):
                     try:
                         ref_audio, sr = generate_reference_audio(
@@ -343,7 +342,7 @@ def main():
     # === ANALYSIS SECTION ===
     st.markdown("---")
 
-    if st.button("🔍 Analyze Pronunciation", type="primary", use_container_width=True):
+    if st.button("Analyze Pronunciation", type="primary", use_container_width=True):
         if st.session_state.ref_audio is None:
             st.warning("Generate reference audio first!")
         elif st.session_state.user_audio is None:
@@ -390,7 +389,7 @@ def analyze_pronunciation(user_audio, ref_audio, text, openai_key):
         overall = (dtw_results['similarity_score'] * 0.8) + (mora_score * 0.2)
 
     # Display results
-    st.header("📊 Results")
+    st.header("Results")
 
     # Scores
     cols = st.columns(4)
