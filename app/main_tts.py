@@ -1,527 +1,110 @@
 """
-Japanese Pronunciation Trainer - Streamlit App
-
-Record any Japanese sentence, get AI-generated reference pronunciation,
-and receive detailed feedback on your pronunciation.
+Japanese Pronunciation Trainer - Reference Audio Mode
+Show less
+Students select a sentence, listen to the pre-recorded reference audio,
+then record their own pronunciation for analysis.
+Text (Japanese, Hiragana, Romaji) and reference audio are loaded from
+local files, so no TTS generation or speech-to-text is needed.
 """
-
 import streamlit as st
 import numpy as np
 import tempfile
 import os
+import re
+import difflib
+
 import matplotlib.pyplot as plt
 import librosa.display
-
-# Import app modules
+import requests
 from audio_processor import (
-    preprocess_audio, load_audio_from_bytes,
+    preprocess_audio, load_audio_from_bytes, load_audio_file,
     audio_to_wav_bytes
 )
 from spectrogram import (
     generate_mel_spectrogram, create_comparison_image,
     create_pitch_comparison_plot, extract_pitch_contour
 )
-from alignment import (
-    compute_dtw_alignment, calculate_overall_score
-)
-from tts_generator import generate_reference_audio
-from realtime_transcription import DeepgramTranscriber
+from alignment import compute_dtw_alignment
 from mora_analysis import (
     analyze_mora_pronunciation,
     create_mora_pitch_visualization,
     segment_into_morae
 )
+from tts_generator import TTSAudioGenerator
 
-# Page config
+
 st.set_page_config(
     page_title="Japanese Pronunciation Trainer",
     page_icon="🎌",
     layout="wide"
 )
-
 SAMPLE_RATE = 22050
-DEEPGRAM_SAMPLE_RATE = 16000
+def parse_sentence_file(content: str) -> list:
+    sentences = []
+    for i, line in enumerate(content.splitlines(), 1):
+        line = line.strip()
+        if line:
+            sentences.append({'num': i, 'japanese': line})
+    return sentences
+def load_reference_audio(japanese_text: str, openai_key: str):
+    """
+    Generate reference audio via TTS for the given Japanese text.
+    Returns (audio_array, sample_rate) or None on failure.
+    """
+    if not openai_key:
+        return None
+    try:
+        gen = TTSAudioGenerator(api_key=openai_key)
+        result = gen.generate_reference(japanese_text)
+        if result is not None:
+            audio, sr = result
+            return preprocess_audio(audio, SAMPLE_RATE), sr
+    except Exception as e:
+        st.error(f"TTS generation error: {e}")
+    return None
+
+def convert_to_hiragana(text: str, api_key: str) -> str:
+    """Use OpenAI to convert Japanese text (or a transcript) to hiragana."""
+    from openai import OpenAI
+    client = OpenAI(api_key=api_key)
+    response = client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": (
+            "Convert this Japanese text to hiragana only. "
+            "Output only the hiragana with no spaces, or explanation. Use the same punctuation as the original sentence:\n" + text
+        )}],
+        max_tokens=200
+    )
+    result = response.choices[0].message.content.strip()
+    if not result:
+        st.warning(f"convert_to_hiragana returned empty for: {text}")
+    return result
+
 
 
 def init_session():
-    """Initialize session state."""
-    if 'user_audio' not in st.session_state:
-        st.session_state.user_audio = None
-    if 'user_audio_bytes' not in st.session_state:
-        st.session_state.user_audio_bytes = None
-    if 'ref_audio' not in st.session_state:
-        st.session_state.ref_audio = None
-    if 'transcription' not in st.session_state:
-        st.session_state.transcription = ""
-    if 'corrected_transcription' not in st.session_state:
-        st.session_state.corrected_transcription = ""
-    if 'user_spectrogram' not in st.session_state:
-        st.session_state.user_spectrogram = None
-    if 'ref_spectrogram' not in st.session_state:
-        st.session_state.ref_spectrogram = None
-
-
-def transcribe_audio_realtime(audio_bytes: bytes, api_key: str) -> str:
-    """
-    Transcribe audio using Deepgram WebSocket.
-    Streams the audio and collects the transcript.
-    """
-    import time
-    import io
-    import soundfile as sf
-
-    # Load audio and convert to 16kHz mono PCM
-    try:
-        # Read the audio file
-        audio_data, sr = sf.read(io.BytesIO(audio_bytes))
-        print(f"[Transcribe] Loaded audio: {len(audio_data)} samples at {sr}Hz")
-
-        # Convert to mono if stereo
-        if len(audio_data.shape) > 1:
-            audio_data = audio_data.mean(axis=1)
-            print(f"[Transcribe] Converted to mono")
-
-        # Resample to 16kHz if needed
-        if sr != DEEPGRAM_SAMPLE_RATE:
-            duration = len(audio_data) / sr
-            new_length = int(duration * DEEPGRAM_SAMPLE_RATE)
-            indices = np.linspace(0, len(audio_data) - 1, new_length)
-            audio_data = np.interp(indices, np.arange(len(audio_data)), audio_data)
-            print(f"[Transcribe] Resampled to {DEEPGRAM_SAMPLE_RATE}Hz: {len(audio_data)} samples")
-
-        # Normalize audio
-        max_val = np.abs(audio_data).max()
-        if max_val > 0:
-            audio_data = audio_data / max_val
-        print(f"[Transcribe] Audio max amplitude: {max_val}")
-
-        # Convert to int16
-        audio_data = (audio_data * 32767).astype(np.int16)
-        audio_bytes_pcm = audio_data.tobytes()
-        print(f"[Transcribe] PCM bytes: {len(audio_bytes_pcm)}")
-
-    except Exception as e:
-        raise Exception(f"Failed to process audio: {e}")
-
-    # Create transcriber
-    transcriber = DeepgramTranscriber(
-        api_key=api_key,
-        language='ja',
-        sample_rate=DEEPGRAM_SAMPLE_RATE,
-        model='nova-3'
-    )
-
-    # Collect transcripts - collect ALL transcripts, not just complete ones
-    transcripts = []
-    final_transcripts = []
-
-    # Track the last interim result as fallback
-    last_interim = []
-
-    def on_transcript(text, is_final, is_complete):
-        print(f"[Transcribe] Got transcript: '{text}' (final={is_final}, complete={is_complete})")
-        last_interim.clear()
-        last_interim.append(text)  # Always keep latest
-        if is_final:
-            final_transcripts.append(text)
-        if is_complete:
-            transcripts.append(text)
-
-    transcriber.set_callbacks(on_transcript=on_transcript)
-
-    # Connect
-    success, msg = transcriber.connect()
-    if not success:
-        raise Exception(f"Failed to connect to Deepgram: {msg}")
-
-    print(f"[Transcribe] Connected, sending {len(audio_bytes_pcm)} bytes of audio...")
-
-    # Send audio in chunks (simulate streaming)
-    chunk_size = DEEPGRAM_SAMPLE_RATE * 2  # 1 second of audio (16-bit = 2 bytes per sample)
-    chunks_sent = 0
-    for i in range(0, len(audio_bytes_pcm), chunk_size):
-        chunk = audio_bytes_pcm[i:i + chunk_size]
-        transcriber.send_audio(chunk)
-        chunks_sent += 1
-        time.sleep(0.05)  # Small delay between chunks
-
-    print(f"[Transcribe] Sent {chunks_sent} chunks")
-
-    # Send CloseStream to signal end of audio and get final results
-    import json
-    if transcriber.ws and transcriber.ws.sock and transcriber.ws.sock.connected:
-        print("[Transcribe] Sending CloseStream signal...")
-        transcriber.ws.send(json.dumps({"type": "CloseStream"}))
-
-    # Wait for final results
-    print("[Transcribe] Waiting for final results...")
-    time.sleep(2.0)
-
-    # Now disconnect
-    transcriber.disconnect()
-
-    print(f"[Transcribe] Final transcripts: {final_transcripts}")
-    print(f"[Transcribe] Complete transcripts: {transcripts}")
-    print(f"[Transcribe] Last interim: {last_interim}")
-
-    # Return combined transcript - prefer complete, then final, then last interim
-    if transcripts:
-        return ' '.join(transcripts)
-    elif final_transcripts:
-        return ' '.join(final_transcripts)
-    elif last_interim:
-        return last_interim[0]
-    else:
-        return ''
-
-
-def main():
-    init_session()
-
-    st.title("Japanese Pronunciation Trainer")
-    st.markdown("*Record any Japanese sentence and get AI-powered pronunciation feedback*")
-
-    # Sidebar - Settings
-    with st.sidebar:
-        st.header("Settings")
-
-        openai_key = st.text_input(
-            "OpenAI API Key",
-            type="password",
-            help="Required for TTS and AI feedback"
-        )
-
-        deepgram_key = st.text_input(
-            "Deepgram API Key",
-            type="password",
-            help="Required for speech-to-text transcription"
-        )
-
-        if not openai_key or not deepgram_key:
-            st.warning("Enter both API keys to continue")
-            st.stop()
-
-        st.markdown("---")
-
-        voice = st.selectbox(
-            "TTS Voice",
-            ["nova", "coral", "sage", "shimmer"],
-            help="Voice for reference audio"
-        )
-
-        style = st.selectbox(
-            "Speaking Style",
-            ["clear", "slow", "natural", "pitch_focus"],
-            help="How the reference is spoken"
-        )
-
-    # Main content - Two columns
-    col1, col2 = st.columns(2)
-
-    # === LEFT COLUMN: User Recording ===
-    with col1:
-        st.header("Your Recording")
-
-        # Audio input
-        user_audio_input = st.audio_input("Record your pronunciation")
-
-        if user_audio_input:
-            # Store the audio bytes
-            audio_bytes = user_audio_input.read()
-            st.session_state.user_audio_bytes = audio_bytes
-
-            # Process audio
-            try:
-                user_audio, _ = load_audio_from_bytes(audio_bytes, sr=SAMPLE_RATE)
-                user_audio = preprocess_audio(user_audio, SAMPLE_RATE)
-                st.session_state.user_audio = user_audio
-                # Clear cached spectrogram when new audio is loaded
-                st.session_state.user_spectrogram = None
-
-                # Play back the audio
-                wav_bytes = audio_to_wav_bytes(user_audio, SAMPLE_RATE)
-                st.audio(wav_bytes, format='audio/wav')
-
-                # Transcribe button
-                if st.button("Transcribe", type="primary"):
-                    with st.spinner("Transcribing with Deepgram..."):
-                        try:
-                            transcription = transcribe_audio_realtime(
-                                audio_bytes,
-                                deepgram_key
-                            )
-                            if transcription:
-                                st.session_state.transcription = transcription
-                                st.session_state.corrected_transcription = transcription
-                                st.success("Transcription complete!")
-                            else:
-                                st.warning("No speech detected. Try speaking more clearly.")
-                        except Exception as e:
-                            st.error(f"Transcription error: {e}")
-
-            except Exception as e:
-                st.error(f"Error loading audio: {e}")
-
-        # Transcription box (editable)
-        if st.session_state.transcription:
-            st.markdown("---")
-            st.markdown("**Transcription** (edit if needed):")
-            corrected = st.text_area(
-                "Transcription",
-                value=st.session_state.corrected_transcription,
-                height=100,
-                label_visibility="collapsed"
-            )
-            st.session_state.corrected_transcription = corrected
-
-    # === RIGHT COLUMN: Reference ===
-    with col2:
-        st.header("Reference")
-
-        # Generate reference button
-        if st.session_state.corrected_transcription:
-            if st.button("Generate Reference", type="primary"):
-                with st.spinner("Generating reference pronunciation..."):
-                    try:
-                        ref_audio, sr = generate_reference_audio(
-                            st.session_state.corrected_transcription,
-                            style=style,
-                            voice=voice,
-                            api_key=openai_key,
-                            sr=SAMPLE_RATE
-                        )
-                        st.session_state.ref_audio = ref_audio
-                        # Clear cached spectrogram when new reference is generated
-                        st.session_state.ref_spectrogram = None
-                        st.success("Reference generated!")
-                    except Exception as e:
-                        st.error(f"Error generating reference: {e}")
-        else:
-            st.info("Record and transcribe your audio first")
-
-        # Show reference audio
-        if st.session_state.ref_audio is not None:
-            wav_bytes = audio_to_wav_bytes(st.session_state.ref_audio, SAMPLE_RATE)
-            st.audio(wav_bytes, format='audio/wav')
-
-    # === SPECTROGRAMS SIDE BY SIDE ===
-    # Display both spectrograms at the same vertical position
-    if st.session_state.user_audio is not None or st.session_state.ref_audio is not None:
-        st.markdown("---")
-        spec_col1, spec_col2 = st.columns(2)
-
-        with spec_col1:
-            if st.session_state.user_audio is not None:
-                # Generate and cache spectrogram
-                if st.session_state.user_spectrogram is None:
-                    st.session_state.user_spectrogram = generate_mel_spectrogram(
-                        st.session_state.user_audio, SAMPLE_RATE
-                    )
-                fig, ax = plt.subplots(figsize=(8, 3))
-                librosa.display.specshow(st.session_state.user_spectrogram, sr=SAMPLE_RATE,
-                                        hop_length=512, x_axis='time', y_axis='mel',
-                                        ax=ax, cmap='viridis')
-                ax.set_title("Your Spectrogram")
-                st.pyplot(fig)
-                plt.close()
-
-        with spec_col2:
-            if st.session_state.ref_audio is not None:
-                # Generate and cache spectrogram
-                if st.session_state.ref_spectrogram is None:
-                    st.session_state.ref_spectrogram = generate_mel_spectrogram(
-                        st.session_state.ref_audio, SAMPLE_RATE
-                    )
-                fig, ax = plt.subplots(figsize=(8, 3))
-                librosa.display.specshow(st.session_state.ref_spectrogram, sr=SAMPLE_RATE,
-                                         hop_length=512, x_axis='time', y_axis='mel',
-                                         ax=ax, cmap='viridis')
-                ax.set_title("Reference Spectrogram")
-                st.pyplot(fig)
-                plt.close()
-
-    # === ANALYSIS SECTION ===
-    st.markdown("---")
-
-    if st.button("Analyze Pronunciation", type="primary", use_container_width=True):
-        if st.session_state.ref_audio is None:
-            st.warning("Generate reference audio first!")
-        elif st.session_state.user_audio is None:
-            st.warning("Record your audio first!")
-        else:
-            analyze_pronunciation(
-                st.session_state.user_audio,
-                st.session_state.ref_audio,
-                st.session_state.corrected_transcription,
-                openai_key
-            )
-
-
-def analyze_pronunciation(user_audio, ref_audio, text, openai_key):
-    """Run pronunciation analysis and display results."""
-
-    with st.spinner("Analyzing..."):
-        # Use cached spectrograms if available
-        if st.session_state.user_spectrogram is not None:
-            user_spec = st.session_state.user_spectrogram
-        else:
-            user_spec = generate_mel_spectrogram(user_audio, SAMPLE_RATE)
-
-        if st.session_state.ref_spectrogram is not None:
-            ref_spec = st.session_state.ref_spectrogram
-        else:
-            ref_spec = generate_mel_spectrogram(ref_audio, SAMPLE_RATE)
-
-        # DTW analysis
-        dtw_results = compute_dtw_alignment(user_audio, ref_audio, SAMPLE_RATE)
-
-        # Extract pitch contours for informational display
-        user_pitch = extract_pitch_contour(user_audio, SAMPLE_RATE)
-        ref_pitch = extract_pitch_contour(ref_audio, SAMPLE_RATE)
-
-        # Calculate pitch similarity
-        pitch_score = calculate_pitch_similarity(user_pitch, ref_pitch)
-
-        # Mora-level analysis
-        mora_results = analyze_mora_pronunciation(user_audio, ref_audio, SAMPLE_RATE, text)
-
-        # Overall score - DTW weighted heavily, mora score lower (TTS pitch may not be accurate)
-        mora_score = mora_results['comparison'].get('overall_score', 50.0)
-        overall = (dtw_results['similarity_score'] * 0.8) + (mora_score * 0.2)
-
-    # Display results
-    st.header("Results")
-
-    # Scores
-    cols = st.columns(4)
-    cols[0].metric("Overall Score", f"{overall:.0f}/100")
-    cols[1].metric("Similarity", f"{dtw_results['similarity_score']:.0f}/100")
-    cols[2].metric("Pitch Accent", f"{mora_score:.0f}/100",
-                   help="Mora-level pitch pattern accuracy")
-    cols[3].metric("Pitch Contour", f"{pitch_score:.0f}/100",
-                   help="Overall pitch shape similarity")
-
-    # Show mora breakdown
-    if mora_results['morae']:
-        morae_display = ' · '.join(mora_results['morae'])
-        reading = mora_results.get('reading', '')
-        if reading:
-            st.markdown(f"**Reading:** {reading}")
-        st.markdown(f"**Morae ({mora_results['num_morae']}):** {morae_display}")
-
-        comparison = mora_results['comparison']
-        if comparison.get('pattern_match'):
-            st.success(f"Pitch pattern matches: {comparison['ref_pattern']}")
-        else:
-            col1, col2 = st.columns(2)
-            col1.markdown(f"**Your pattern:** `{comparison.get('user_pattern', '?')}`")
-            col2.markdown(f"**Target pattern:** `{comparison.get('ref_pattern', '?')}`")
-
-            if comparison.get('problem_morae'):
-                st.warning(f"Check morae: {', '.join(str(i+1) for i in comparison['problem_morae'])}")
-
-    # Tabs for detailed analysis
-    tab1, tab2, tab3, tab4 = st.tabs(["Spectrograms", "Pitch Contour", "Mora Analysis", "AI Feedback"])
-
-    with tab1:
-        # Create comparison image
-        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
-            comparison_path = f.name
-        create_comparison_image(user_spec, ref_spec, SAMPLE_RATE, output_path=comparison_path)
-        st.image(comparison_path, caption="Top: Reference | Bottom: Your pronunciation")
-        os.unlink(comparison_path)
-
-    with tab2:
-        # Pitch comparison
-        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
-            pitch_path = f.name
-        create_pitch_comparison_plot(user_pitch, ref_pitch, SAMPLE_RATE, output_path=pitch_path)
-        st.image(pitch_path, caption="Blue: Reference | Red: You")
-        os.unlink(pitch_path)
-
-        st.info("**Note:** Pitch patterns are informational only. The reference is AI-generated based on your transcription.")
-
-    with tab3:
-        # Mora-level pitch visualization
-        if mora_results['morae']:
-            with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
-                mora_viz_path = f.name
-
-            create_mora_pitch_visualization(
-                mora_results['morae'],
-                mora_results['user_pitch'],
-                mora_results['ref_pitch'],
-                output_path=mora_viz_path
-            )
-            st.image(mora_viz_path, caption="Pitch per mora (Blue: Reference, Red: You)")
-            os.unlink(mora_viz_path)
-
-            # Detailed feedback
-            st.markdown("### Detailed Feedback")
-            st.markdown(mora_results['feedback'])
-
-            # Show individual mora scores
-            if mora_results['comparison'].get('mora_scores'):
-                st.markdown("### Mora Scores")
-                scores = mora_results['comparison']['mora_scores']
-                for i, (mora, score) in enumerate(zip(mora_results['morae'], scores)):
-                    if score >= 80:
-                        st.markdown(f"  {i+1}. **{mora}**: {score:.0f}/100 ✓")
-                    elif score >= 50:
-                        st.markdown(f"  {i+1}. **{mora}**: {score:.0f}/100 ⚠")
-                    else:
-                        st.markdown(f"  {i+1}. **{mora}**: {score:.0f}/100 ✗")
-        else:
-            st.info("No mora analysis available - Japanese text not detected")
-
-        st.caption("Note: Pitch accent patterns are compared against TTS reference, which may not reflect standard dictionary patterns.")
-
-    with tab4:
-        # AI Feedback using GPT-5-mini vision
-        with st.spinner("Getting AI feedback..."):
-            try:
-                # Create comparison image for AI
-                with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
-                    ai_image_path = f.name
-                create_comparison_image(user_spec, ref_spec, SAMPLE_RATE, output_path=ai_image_path)
-
-                from feedback import analyze_general_pronunciation
-
-                scores = {
-                    'similarity_score': dtw_results['similarity_score'],
-                    'pitch_score': pitch_score
-                }
-
-                feedback = analyze_general_pronunciation(
-                    ai_image_path,
-                    text,
-                    scores,
-                    api_key=openai_key
-                )
-
-                st.markdown("### AI Analysis")
-                st.markdown(feedback)
-
-                os.unlink(ai_image_path)
-
-            except Exception as e:
-                st.error(f"AI feedback error: {e}")
-                st.info("Quantitative analysis is still available above.")
-
-
+    """Initialize Streamlit session state."""
+    defaults = {
+        'sentences': [],
+        'current_idx': 0,
+        'user_audio': None,
+        'user_audio_bytes': None,
+        'ref_audio': None,
+        'user_spectrogram': None,
+        'ref_spectrogram': None,
+   #     'uploaded_audio_files': {},
+    }
+    for key, val in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = val
 def calculate_pitch_similarity(user_pitch: dict, ref_pitch: dict) -> float:
-    """Calculate similarity between pitch contours."""
+    """Calculate pitch contour correlation as a 0-100 score."""
     user_f0 = user_pitch['f0_semitones']
     ref_f0 = ref_pitch['f0_semitones']
-
-    # Remove NaN values and resample to same length
     user_clean = user_f0[~np.isnan(user_f0)]
     ref_clean = ref_f0[~np.isnan(ref_f0)]
-
     if len(user_clean) < 2 or len(ref_clean) < 2:
-        return 50.0  # Default middle score
-
-    # Resample to same length
+        return 50.0
     target_len = min(len(user_clean), len(ref_clean), 100)
     user_resampled = np.interp(
         np.linspace(0, 1, target_len),
@@ -533,17 +116,431 @@ def calculate_pitch_similarity(user_pitch: dict, ref_pitch: dict) -> float:
         np.linspace(0, 1, len(ref_clean)),
         ref_clean
     )
-
-    # Calculate correlation
     correlation = np.corrcoef(user_resampled, ref_resampled)[0, 1]
-
-    # Convert to score (0-100)
     if np.isnan(correlation):
         return 50.0
+    return max(0.0, min(100.0, (correlation + 1) * 50))
+def transcribe_with_deepgram(audio_bytes: bytes, api_key: str) -> str:
+    """
+    Send audio bytes to Deepgram REST API and return the Japanese transcript.
+    Returns empty string on failure.
+    """
+    url = "https://api.deepgram.com/v1/listen?language=ja&model=nova-3&smart_format=true"
+    headers = {
+        "Authorization": f"Token {api_key}",
+        "Content-Type": "audio/wav",
+    }
+    try:
+        resp = requests.post(url, headers=headers, data=audio_bytes, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        transcript = (
+            data.get("results", {})
+                .get("channels", [{}])[0]
+                .get("alternatives", [{}])[0]
+                .get("transcript", "")
+                .strip()
+        )
+        return transcript
+    except Exception as e:
+        st.error(f"Deepgram transcription error: {e}")
+        return ""
+def levenshtein_distance(a: str, b: str) -> int:
+    """Character-level Levenshtein edit distance."""
+    m, n = len(a), len(b)
+    dp = list(range(n + 1))
+    for i in range(1, m + 1):
+        prev = dp[0]
+        dp[0] = i
+        for j in range(1, n + 1):
+            temp = dp[j]
+            if a[i - 1] == b[j - 1]:
+                dp[j] = prev
+            else:
+                dp[j] = 1 + min(prev, dp[j], dp[j - 1])
+            prev = temp
+    return dp[n]
+def edit_distance_score(transcript: str, expected: str) -> float:
+    """
+    Convert edit distance between transcript and expected hiragana to 0-100 score.
+    Strips spaces before comparison so spacing differences don't penalise.
+    """
+    t = transcript.replace(" ", "").replace("　", "")
+    e = expected.replace(" ", "").replace("　", "")
+    if not e:
+        return 50.0
+    dist = levenshtein_distance(t, e)
+    max_len = max(len(t), len(e))
+    return max(0.0, 100.0 * (1 - dist / max_len))
+def analyze_pronunciation(user_audio, ref_audio, sentence, openai_key, deepgram_key="", user_audio_bytes=None):
+    """Run full pronunciation analysis and display results."""
+    # Use hiragana directly — no MeCab needed since it's given in the text file
+    hiragana = convert_to_hiragana(sentence['japanese'], openai_key)
+    japanese = sentence.get('japanese', hiragana)
+    with st.spinner("Analyzing..."):
+        # Use cached spectrograms if available
+        if st.session_state.user_spectrogram is None:
+            st.session_state.user_spectrogram = generate_mel_spectrogram(user_audio, SAMPLE_RATE)
+        user_spec = st.session_state.user_spectrogram
+        if st.session_state.ref_spectrogram is None:
+            st.session_state.ref_spectrogram = generate_mel_spectrogram(ref_audio, SAMPLE_RATE)
+        ref_spec = st.session_state.ref_spectrogram
+        # dtw_results = compute_dtw_alignment(user_audio, ref_audio, SAMPLE_RATE)
+        user_pitch = extract_pitch_contour(user_audio, SAMPLE_RATE)
+        ref_pitch = extract_pitch_contour(ref_audio, SAMPLE_RATE)
+        pitch_score = calculate_pitch_similarity(user_pitch, ref_pitch)
+        # Pass hiragana directly so mora_analysis skips MeCab kanji conversion
+        mora_results = analyze_mora_pronunciation(user_audio, ref_audio, SAMPLE_RATE, hiragana)
+        mora_score = mora_results['comparison'].get('overall_score', 50.0)
+        # ── STT edit-distance score ───────────────────────────────────────────
+        stt_score = None
+        stt_transcript = ""
+        if deepgram_key and user_audio_bytes:
+            with st.spinner("Transcribing with Deepgram..."):
+                stt_transcript = transcribe_with_deepgram(user_audio_bytes, deepgram_key)
+            if stt_transcript:
+                stt_transcript_hiragana = convert_to_hiragana(stt_transcript, openai_key) if stt_transcript else ""
+                stt_score = edit_distance_score(stt_transcript_hiragana, hiragana)
 
-    score = max(0, min(100, (correlation + 1) * 50))
-    return score
+
+        # Overall: if we have an STT score, weight it heavily as it is the most
+        # reliable signal; otherwise fall back to DTW-only.
+        # if stt_score is not None:
+        #     overall = stt_score * 0.6 + dtw_results['similarity_score'] * 0.25 + mora_score * 0.15
+        # else:
+        #     overall = dtw_results['similarity_score'] * 0.8 + mora_score * 0.2
+    # ── Scores ───────────────────────────────────────────────────────────────
+    st.header("Results")
+    if stt_score is not None:
+        cols = st.columns(1)
+        # cols[0].metric("Overall Score", f"{overall:.0f}/100")
+        cols[0].metric("Transcription", f"{stt_score:.0f}/100",
+                       help="Edit distance between Deepgram transcript and expected hiragana")
+        # cols[2].metric("Similarity", f"{dtw_results['similarity_score']:.0f}/100")
+        # cols[3].metric("Pitch Accent", f"{mora_score:.0f}/100",
+                       # help="Mora-level pitch pattern accuracy")
+        # cols[4].metric("Pitch Contour", f"{pitch_score:.0f}/100",
+                      # help="Overall pitch shape similarity")
+        def _diff_html(got: str, expected: str) -> str:
+            got_c = got.replace(" ", "").replace("　", "")
+            exp_c = expected.replace(" ", "").replace("　", "")
+            matcher = difflib.SequenceMatcher(None, got_c, exp_c)
+            got_html, exp_html = [], []
+            for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                g, e = got_c[i1:i2], exp_c[j1:j2]
+                if tag == 'equal':
+                    got_html.append(f'<span style="color:#6dbf6d">{g}</span>')
+                    exp_html.append(f'<span style="color:#6dbf6d">{e}</span>')
+                elif tag == 'replace':
+                    got_html.append(f'<span style="background:#5c1a1a;color:#ff9999">{g}</span>')
+                    exp_html.append(f'<span style="background:#1a3d1a;color:#99ff99">{e}</span>')
+                elif tag == 'delete':
+                    got_html.append(f'<span style="background:#5c1a1a;color:#ff9999">{g}</span>')
+                elif tag == 'insert':
+                    exp_html.append(f'<span style="background:#1a3d1a;color:#99ff99">{e}</span>')
+            return ''.join(got_html), ''.join(exp_html)
+
+        got_html, exp_html = _diff_html(stt_transcript_hiragana or '', hiragana)
+        st.markdown(f"**Deepgram heard:** {got_html or '(nothing)'}", unsafe_allow_html=True)
+        st.markdown(f"**Expected:** {exp_html}", unsafe_allow_html=True)
+        # cols = st.columns(4)
+        # cols[0].metric("Overall Score", f"{overall:.0f}/100")
+        # cols[1].metric("Similarity", f"{dtw_results['similarity_score']:.0f}/100")
+        # cols[2].metric("Pitch Accent", f"{mora_score:.0f}/100",
+        #                help="Mora-level pitch pattern accuracy")
+        # cols[3].metric("Pitch Contour", f"{pitch_score:.0f}/100",
+        #                help="Overall pitch shape similarity")
+    # Mora summary
+    if mora_results['morae']:
+        morae_display = ' · '.join(mora_results['morae'])
+        st.markdown(f"**Morae ({mora_results['num_morae']}):** {morae_display}")
+        comparison = mora_results['comparison']
+        if comparison.get('pattern_match'):
+            st.success(f"Pitch pattern matches: {comparison['ref_pattern']}")
+        else:
+            c1, c2 = st.columns(2)
+            c1.markdown(f"**Your pattern:** `{comparison.get('user_pattern', '?')}`")
+            c2.markdown(f"**Target pattern:** `{comparison.get('ref_pattern', '?')}`")
+            if comparison.get('problem_morae'):
+                st.warning(
+                    f"Check morae: {', '.join(str(i + 1) for i in comparison['problem_morae'])}"
+                )
+    # ── Tabs ─────────────────────────────────────────────────────────────────
+    tab2, tab3, tab4, tab_wave = st.tabs(
+        ["Pitch Contour", "Mora Analysis", "AI Feedback", "Waveforms"]
+    )
+    # with tab1:
+    #     with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
+    #         comparison_path = f.name
+    #     try:
+    #         create_comparison_image(user_spec, ref_spec, SAMPLE_RATE,
+    #                                 output_path=comparison_path)
+    #         st.image(comparison_path, caption="Top: Reference | Bottom: Your pronunciation")
+    #     finally:
+    #         os.unlink(comparison_path)
+    with tab2:
+        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
+            pitch_path = f.name
+        try:
+            create_pitch_comparison_plot(user_pitch, ref_pitch, SAMPLE_RATE,
+                                         output_path=pitch_path)
+            st.image(pitch_path, caption="Blue: Reference | Red: You")
+        finally:
+            os.unlink(pitch_path)
+    with tab3:
+        if mora_results['morae']:
+            with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
+                mora_viz_path = f.name
+            try:
+                create_mora_pitch_visualization(
+                    mora_results['morae'],
+                    mora_results['user_pitch'],
+                    mora_results['ref_pitch'],
+                    output_path=mora_viz_path
+                )
+                st.image(mora_viz_path,
+                         caption="Pitch per mora (Blue: Reference, Red: You)")
+            finally:
+                os.unlink(mora_viz_path)
+            st.markdown("### Feedback")
+            st.markdown(mora_results['feedback'])
+            if mora_results['comparison'].get('mora_scores'):
+                st.markdown("### Mora Scores")
+                for i, (mora, score) in enumerate(
+                    zip(mora_results['morae'], mora_results['comparison']['mora_scores'])
+                ):
+                    if score >= 80:
+                        st.success(f"{i + 1}. **{mora}**: {score:.0f}/100 ✓")
+                    elif score >= 50:
+                        st.warning(f"{i + 1}. **{mora}**: {score:.0f}/100 ⚠")
+                    else:
+                        st.error(f"{i + 1}. **{mora}**: {score:.0f}/100 ✗")
 
 
+        else:
+            st.info("No mora analysis available")
+    with tab4:
+        if not openai_key:
+            st.info("Enter an OpenAI API key in the sidebar to enable AI feedback.")
+        else:
+            with st.spinner("Getting AI feedback..."):
+                try:
+                    from feedback import analyze_general_pronunciation
+                    scores = {
+                        'stt_transcript': stt_transcript_hiragana,
+                        'expected_text': hiragana,
+                        'stt_score': stt_score,
+                        'mora_score': mora_score,
+                        'user_pattern': mora_results['comparison'].get('user_pattern', ''),
+                        'ref_pattern': mora_results['comparison'].get('ref_pattern', ''),
+                        'problem_morae': mora_results['comparison'].get('problem_morae', []),
+                        'morae': mora_results.get('morae', []),
+                    }
+                    feedback = analyze_general_pronunciation(
+                        japanese, scores, api_key=openai_key
+                    )
+                    st.markdown("### AI Analysis")
+                    st.markdown(feedback)
+                except Exception as e:
+                    st.error(f"AI feedback error: {e}")
+
+
+
+    with tab_wave:
+        import numpy as np
+        fig, ax = plt.subplots(figsize=(10, 3))
+        # Normalize both to [-1, 1] for fair visual comparison
+        u = st.session_state.user_audio
+        r = st.session_state.ref_audio
+        u_norm = u / (np.max(np.abs(u)) + 1e-8)
+        r_norm = r / (np.max(np.abs(r)) + 1e-8)
+        t_user = np.linspace(0, len(u_norm) / SAMPLE_RATE, len(u_norm))
+        t_ref  = np.linspace(0, len(r_norm) / SAMPLE_RATE, len(r_norm))
+        ax.plot(t_ref,  r_norm, color='#3498db', alpha=0.7, linewidth=0.8, label='Reference')
+        ax.plot(t_user, u_norm, color='#e74c3c', alpha=0.7, linewidth=0.8, label='You')
+        ax.set_xlabel("Time (s)")
+        ax.set_ylabel("Amplitude")
+        ax.legend(loc='upper right')
+        ax.set_title("Waveform Comparison")
+        ax.grid(True, alpha=0.3)
+        st.pyplot(fig)
+        plt.close()
+
+
+def main():
+    init_session()
+    st.title("Japanese Pronunciation Trainer")
+    st.markdown("*Select a sentence, listen to the reference, then record your pronunciation*")
+    # ── Sidebar ───────────────────────────────────────────────────────────────
+    with st.sidebar:
+        st.header("Settings")
+        openai_key = st.text_input(
+            "OpenAI API Key (optional)",
+            type="password",
+            help="Required for AI Feedback tab only"
+        )
+        deepgram_key = st.text_input(
+            "Deepgram API Key (optional)",
+            type="password",
+            help="Enables speech-to-text scoring: your speech is transcribed to hiragana and compared to the expected text"
+        )
+        st.markdown("---")
+        st.subheader("Data Sources")
+
+        text_file_upload = st.file_uploader(
+            "Upload Sentence Text File",
+            type=['txt'],
+            help="Structured text file with Japanese, Hiragana, and Romaji"
+        )
+
+        text_file_path = st.text_input(
+            "Or enter text file path",
+            value="sentences.txt",
+            help="Path to sentence text file (used if no file uploaded above)"
+        )
+
+
+    # ── Load sentences ────────────────────────────────────────────────────────
+    if not st.session_state.sentences:
+        content = None
+        if text_file_upload is not None:
+            content = text_file_upload.read().decode('utf-8')
+        elif text_file_path and os.path.exists(text_file_path):
+            with open(text_file_path, 'r', encoding='utf-8') as f:
+                content = f.read()
+        if content:
+            st.session_state.sentences = parse_sentence_file(content)
+    sentences = st.session_state.sentences
+    if not sentences:
+        st.info("Upload your sentence text file using the sidebar, or enter its path.")
+        st.markdown("**Expected format:**")
+        st.code(
+            "私は漢字がたくさん読めるようになりました。\n"
+            "\n"
+            "..."
+        )
+        return
+    # ── Sentence selector ─────────────────────────────────────────────────────
+    st.markdown("---")
+    col_prev, col_select, col_next = st.columns([1, 10, 1])
+    with col_select:
+        options = [f"{s['num']}. {s.get('japanese', '')}" for s in sentences]
+        selected_idx = st.selectbox(
+            "Sentence",
+            range(len(sentences)),
+            format_func=lambda i: options[i],
+            index=st.session_state.current_idx,
+            label_visibility="collapsed"
+        )
+    with col_prev:
+        if st.button("◀", disabled=(selected_idx == 0), use_container_width=True):
+            selected_idx = selected_idx - 1
+    with col_next:
+        if st.button("▶", disabled=(selected_idx == len(sentences) - 1),
+                     use_container_width=True):
+            selected_idx = selected_idx + 1
+    # Clear cached audio when the sentence changes
+    if selected_idx != st.session_state.current_idx:
+        st.session_state.current_idx = selected_idx
+        st.session_state.user_audio = None
+        st.session_state.user_audio_bytes = None
+        st.session_state.ref_audio = None
+        st.session_state.user_spectrogram = None
+        st.session_state.ref_spectrogram = None
+        st.rerun()
+    sentence = sentences[selected_idx]
+    # ── Sentence display ──────────────────────────────────────────────────────
+    st.markdown("---")
+    st.markdown(f"### {sentence.get('japanese', '')}")
+    st.markdown(f"{convert_to_hiragana(sentence['japanese'], openai_key)}")
+    # if sentence.get('hiragana'):
+    #     st.markdown(f"**Hiragana:** {sentence['hiragana']}")
+    # if sentence.get('romaji'):
+    #     st.markdown(f"**Romaji:** {sentence['romaji']}")
+    st.markdown("---")
+    # ── Reference | Recording columns ─────────────────────────────────────────
+    col1, col2 = st.columns(2)
+    with col1:
+        st.subheader("Reference")
+        # Load reference audio if not already cached
+        if st.session_state.ref_audio is None:
+            result = load_reference_audio(sentence.get('japanese', ''), openai_key)
+            if result is not None:
+                st.session_state.ref_audio = result[0]
+                st.session_state.ref_spectrogram = None
+
+        if st.session_state.ref_audio is not None:
+            wav_bytes = audio_to_wav_bytes(st.session_state.ref_audio, SAMPLE_RATE)
+            st.audio(wav_bytes, format='audio/wav')
+        else:
+            st.warning(
+                f"Reference audio not found. "
+           #     f"Expected: `{audio_folder}/sent{sentence['num']}.(wav|mp3|...)`"
+            )
+    with col2:
+        st.subheader("Your Recording")
+        user_audio_input = st.audio_input("Record your pronunciation")
+        if user_audio_input:
+            audio_bytes = user_audio_input.read()
+            try:
+                user_audio, _ = load_audio_from_bytes(audio_bytes, sr=SAMPLE_RATE)
+                user_audio = preprocess_audio(user_audio, SAMPLE_RATE)
+                st.session_state.user_audio = user_audio
+                st.session_state.user_audio_bytes = audio_bytes
+                st.session_state.user_spectrogram = None
+                wav_bytes = audio_to_wav_bytes(user_audio, SAMPLE_RATE)
+                st.audio(wav_bytes, format='audio/wav')
+            except Exception as e:
+                st.error(f"Error loading audio: {e}")
+    # ── Side-by-side spectrogram preview ──────────────────────────────────────
+    # if st.session_state.user_audio is not None or st.session_state.ref_audio is not None:
+    #     st.markdown("---")
+    #     spec_col1, spec_col2 = st.columns(2)
+    #     with spec_col1:
+    #         if st.session_state.user_audio is not None:
+    #             if st.session_state.user_spectrogram is None:
+    #                 st.session_state.user_spectrogram = generate_mel_spectrogram(
+    #                     st.session_state.user_audio, SAMPLE_RATE
+    #                 )
+    #             fig, ax = plt.subplots(figsize=(8, 3))
+    #             librosa.display.specshow(
+    #                 st.session_state.user_spectrogram, sr=SAMPLE_RATE,
+    #                 hop_length=512, x_axis='time', y_axis='mel',
+    #                 ax=ax, cmap='viridis'
+    #             )
+    #             ax.set_title("Your Spectrogram")
+    #             st.pyplot(fig)
+    #             plt.close()
+    #     with spec_col2:
+    #         if st.session_state.ref_audio is not None:
+    #             if st.session_state.ref_spectrogram is None:
+    #                 st.session_state.ref_spectrogram = generate_mel_spectrogram(
+    #                     st.session_state.ref_audio, SAMPLE_RATE
+    #                 )
+    #             fig, ax = plt.subplots(figsize=(8, 3))
+    #             librosa.display.specshow(
+    #                 st.session_state.ref_spectrogram, sr=SAMPLE_RATE,
+    #                 hop_length=512, x_axis='time', y_axis='mel',
+    #                 ax=ax, cmap='viridis'
+    #             )
+    #             ax.set_title("Reference Spectrogram")
+    #             st.pyplot(fig)
+    #             plt.close()
+    # ── Analyze button ────────────────────────────────────────────────────────
+    st.markdown("---")
+    if st.button("Analyze Pronunciation", type="primary", use_container_width=True):
+        if st.session_state.ref_audio is None:
+            st.warning("Reference audio not loaded!")
+        elif st.session_state.user_audio is None:
+            st.warning("Record your pronunciation first!")
+        else:
+            analyze_pronunciation(
+                st.session_state.user_audio,
+                st.session_state.ref_audio,
+                sentence,
+                openai_key,
+                deepgram_key=deepgram_key,
+                user_audio_bytes=st.session_state.user_audio_bytes,
+            )
 if __name__ == "__main__":
     main()
