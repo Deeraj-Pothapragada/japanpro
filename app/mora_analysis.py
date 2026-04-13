@@ -605,7 +605,12 @@ def create_mora_pitch_visualization(
     ax.set_ylabel('Pitch (Hz)')
     ax.set_title('Mora-level Pitch Comparison')
     ax.set_xticks(x)
-    ax.set_xticklabels(morae, fontsize=14)
+    from matplotlib import font_manager as _fm
+    _jp = next((f.name for f in _fm.fontManager.ttflist
+                    if any(k in f.name for k in ['Noto', 'CJK', 'Gothic', 'Mincho', 'IPA', 'Meiryo'])), None)
+    ax.set_xticklabels(morae, fontsize=14, fontfamily=_jp if _jp else 'DejaVu Sans')
+
+
     ax.legend()
 
     # Add H/L labels
